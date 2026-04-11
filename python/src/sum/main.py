@@ -19,43 +19,50 @@ class SumFilter:
             MOM_HOST, INPUT_QUEUE
         )
         self.data_output_exchanges = []
+        # Aca esta definiendo exchanges (topicos) por cada nodo de agregacion, y 
+        # cada nodo de agregacion se suscribe a su propio exchange.
+        # TODO: Cambiar.
         for i in range(AGGREGATION_AMOUNT):
             data_output_exchange = middleware.MessageMiddlewareExchangeRabbitMQ(
                 MOM_HOST, AGGREGATION_PREFIX, [f"{AGGREGATION_PREFIX}_{i}"]
             )
             self.data_output_exchanges.append(data_output_exchange)
-        self.amount_by_fruit = {}
+        self.amount_by_fruit_per_client = {}
 
-    def _process_data(self, fruit, amount):
+    def _process_data(self, client_id, fruit, amount):
         logging.info(f"Process data")
-        self.amount_by_fruit[fruit] = self.amount_by_fruit.get(
+        amount_by_fruit = self.amount_by_fruit_per_client.get(client_id, {})
+        amount_by_fruit[fruit] = amount_by_fruit.get(
             fruit, fruit_item.FruitItem(fruit, 0)
         ) + fruit_item.FruitItem(fruit, int(amount))
+        self.amount_by_fruit_per_client[client_id] = amount_by_fruit
 
-    def _process_eof(self):
+    def _process_eof(self, client_id):
         logging.info(f"Broadcasting data messages")
-        for final_fruit_item in self.amount_by_fruit.values():
+        fruits_final_sum = self.amount_by_fruit_per_client[client_id]
+        for fruit_item in fruits_final_sum.values():
             for data_output_exchange in self.data_output_exchanges:
                 data_output_exchange.send(
                     message_protocol.internal.serialize(
-                        [final_fruit_item.fruit, final_fruit_item.amount]
+                        [client_id, fruit_item.fruit, fruit_item.amount]
                     )
                 )
 
         logging.info(f"Broadcasting EOF message")
         for data_output_exchange in self.data_output_exchanges:
-            data_output_exchange.send(message_protocol.internal.serialize([]))
+            data_output_exchange.send(message_protocol.internal.serialize([client_id]))
 
 
     def process_data_messsage(self, message, ack, nack):
         fields = message_protocol.internal.deserialize(message)
-        if len(fields) == 2:
+        if len(fields) == 3:
             self._process_data(*fields)
         else:
             self._process_eof(*fields)
         ack()
 
     def start(self):
+        # TODO: Que los mensajes se consuman concurrentemente.
         self.input_queue.start_consuming(self.process_data_messsage)
 
 def main():

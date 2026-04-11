@@ -25,8 +25,10 @@ class JoinFilter:
 
     def process_messsage(self, message, ack, nack):
         logging.info("Received top")
-        fruit_top = message_protocol.internal.deserialize(message)
-        self.output_queue.send(message_protocol.internal.serialize(fruit_top))
+        fields = message_protocol.internal.deserialize(message)
+        # TODO: Esto asume un unico nodo de agregacion, hay que cambiarlo para que 
+        # reciba mensajes de varios nodos de agregacion y los combine.
+        self.output_queue.send(message_protocol.internal.serialize(fields))
         ack()
 
     def start(self):

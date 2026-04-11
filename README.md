@@ -1,6 +1,6 @@
 # Trabajo Práctico - Coordinación
 
-En este trabajo se busca familiarizar a los estudiantes con los desafíos de la coordinación del trabajo y el control de la complejidad en sistemas distribuidos. Para tal fin se provee un esqueleto de un sistema de control de stock de una verdulería y un conjunto de escenarios de creciente grado de complejidad y distribución que demandarán mayor sofisticación en la comunicación de las partes involucradas.
+El presente trabajo simula un sistema de control de stock de una verdulería con un conjunto de escenarios de creciente grado de complejidad y distribución donde se buscará como objetivo el correcto manejo de la complejidad del sistema distribuido.   
 
 ## Ejecución
 
@@ -14,7 +14,7 @@ En este trabajo se busca familiarizar a los estudiantes con los desafíos de la 
 
 `make switch`: Permite alternar rápidamente entre los archivos de docker compose de los distintos escenarios provistos.
 
-## Elementos del sistema objetivo
+## Elementos del sistema
 
 ![ ](./imgs/diagrama_de_robustez.jpg  "Diagrama de Robustez")
 *Fig. 1: Diagrama de Robustez*
@@ -24,6 +24,25 @@ En este trabajo se busca familiarizar a los estudiantes con los desafíos de la 
 Lee un archivo de entrada y envía por TCP/IP pares (fruta, cantidad) al sistema.
 Cuando finaliza el envío de datos, aguarda un top de pares (fruta, cantidad) y vuelca el resultado en un archivo de salida csv.
 El criterio y tamaño del top dependen de la configuración del sistema. Por defecto se trata de un top 3 de frutas de acuerdo a la cantidad total almacenada.
+
+#### Múltiples clientes: 
+
+Para el manejo de múltiples clientes, se modificó el esqueleto otorgado del trabajo práctico para identificar los mensajes mandados a través del protocolo interno con un ID del cliente.  
+Se notó lo siguiente: el nodo `gateway` guarda en una lista (`client_list`) pares de instancias de `MessageHandler` con sockets de clientes. Así, cada cliente tiene su propia instancia de `MessageHandler`. El nodo `gateway` envía el top de frutas a un cliente solo si pudo deserializar el mensaje del top recibido con la instancia de `MessageHandler` de ese mismo cliente.  
+Para que cada cliente reciba su respectivo top de frutas, se definió que cada instancia de `MessageHandler` de cada cliente pueda deserializar el mensaje del top sólo si el mensaje es destinado al mismo cliente que creó la instancia del `MessageHandler`. Para ello:  
+- Se definió un UUID al momento de instanciar un `MessageHandler`, que representará el ID del cliente que lo creó.  
+  - Se eligió utilizar un UUID ya que el gateway no provee ningún tipo de ID de cliente al handler. Se pudo haber utilizado una variable global para el conteo de clientes e implementar un ID incremental, pero el UUID es una opción mucho más limpia.  
+- Todos los mensajes fueron identificados con el respectivo ID de cliente insertado al principio.  
+- Se utilizaron diccionarios en los nodos de `sum` y `aggregation` para no perder la referencia de a qué cliente pertenece cada suma de frutas.  
+- Al momento de deserializar el top de frutas en el `gateway`, se verificó que el ID que llega en el mensaje sea igual al ID guardado en la instancia de `MessageHandler` del respectivo cliente y se devuelve el resto del mensaje. Sino se retorna `None`:  
+  ```python
+  # /src/gateway/message_handler/message_handler.py
+  def deserialize_result_message(self, message):
+        fields = message_protocol.internal.deserialize(message)
+        if fields[0] == self._client_id:
+            return fields[1:]
+        return None
+  ```
 
 ### Gateway
 
@@ -50,32 +69,7 @@ Cuando se detecta el final de la ingesta, se envía el top final hacia el gatewa
 
 ## Limitaciones del esqueleto provisto
 
-La implementación base respeta la división de responsabilidades de los distintos controles y hace uso de la clase `FruitItem` como un elemento opaco, sin asumir la implementación de las funciones de Suma y Comparación.
-
-No obstante, esta implementación no cubre los objetivos buscados tal y como es presentada. Entre sus falencias puede destactarse que:
-
- - No se implementa la interfaz del middleware. 
- - No se dividen los flujos de datos de los clientes más allá del Gateway, por lo que no se es capaz de resolver múltiples consultas concurrentemente.
  - No se implementan mecanismos de sincronización que permitan escalar los controles Sum y Aggregator. En particular:
    - Las instancias de Sum se dividen el trabajo, pero solo una de ellas recibe la notificación de finalización en la ingesta de datos.
    - Las instancias de Sum realizan _broadcast_ a todas las instancias de Aggregator, en lugar de agrupar los datos por algún criterio y evitar procesamiento redundante.
   - No se maneja la señal SIGTERM, con la salvedad de los clientes y el Gateway.
-
-## Condiciones de Entrega
-
-El código de este repositorio se agrupa en dos carpetas, una para Python y otra para Golang. Los estudiantes deberán elegir **sólo uno** de estos lenguajes y realizar una implementación que funcione correctamente ante cambios en la multiplicidad de los controles (archivo de docker compose), los archivos de entrada y las implementaciones de las funciones de Suma y Comparación del `FruitItem`.
-
-![ ](./imgs/mutabilidad.jpg  "Mutabilidad de Elementos")
-*Fig. 2: Elementos mutables e inmutables*
-
-A modo de referencia, en la *Figura 2* se marcan en tonos oscuros los elementos que los estudiantes no deben alterar y en tonos claros aquellos sobre los que tienen libertad de decisión.
-Al momento de la evaluación y ejecución de las pruebas se **descartarán** o **reemplazarán** :
-
-- Los archivos de entrada de la carpeta `datasets`.
-- El archivo docker compose principal y los de la carpeta `scenarios`.
-- Todos los archivos Dockerfile.
-- Todo el código del cliente.
-- Todo el código del gateway, salvo `message_handler`.
-- La implementación del protocolo de comunicación externo y `FruitItem`.
-
-Redactar un breve informe explicando el modo en que se coordinan las instancias de Sum y Aggregation, así como el modo en el que el sistema escala respecto a los clientes y a la cantidad de controles.
