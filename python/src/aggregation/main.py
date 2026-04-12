@@ -24,6 +24,7 @@ class AggregationFilter:
             MOM_HOST, OUTPUT_QUEUE
         )
         self.fruit_top_per_client = {}
+        self._eof_received_per_client = {}
 
     def _process_data(self, client_id, fruit, amount):
         logging.info("Processing data message")
@@ -33,6 +34,7 @@ class AggregationFilter:
                 fruit_top[i] = fruit_top[i] + fruit_item.FruitItem(
                     fruit, amount
                 )
+                fruit_top.sort()
                 self.fruit_top_per_client[client_id] = fruit_top
                 return
         bisect.insort(fruit_top, fruit_item.FruitItem(fruit, amount))
@@ -40,6 +42,14 @@ class AggregationFilter:
 
     def _process_eof(self, client_id):
         logging.info("Received EOF")
+
+        if client_id not in self._eof_received_per_client:
+            self._eof_received_per_client[client_id] = 0
+        self._eof_received_per_client[client_id] += 1
+        if self._eof_received_per_client[client_id] < SUM_AMOUNT:
+            logging.info(f"Waiting for more EOF messages from client {client_id}")
+            return
+        
         fruit_chunk = list(self.fruit_top_per_client[client_id][-TOP_SIZE:])
         fruit_chunk.reverse()
         fruit_top = list(
@@ -49,7 +59,9 @@ class AggregationFilter:
             )
         )
         self.output_queue.send(message_protocol.internal.serialize([client_id] + fruit_top))
+
         del self.fruit_top_per_client[client_id]
+        del self._eof_received_per_client[client_id]
 
     def process_messsage(self, message, ack, nack):
         logging.info("Process message")

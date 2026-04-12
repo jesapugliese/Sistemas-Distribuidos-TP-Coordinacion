@@ -32,7 +32,7 @@ Se notó lo siguiente: el nodo `gateway` guarda en una lista (`client_list`) par
 Para que cada cliente reciba su respectivo top de frutas, se definió que cada instancia de `MessageHandler` de cada cliente pueda deserializar el mensaje del top sólo si el mensaje es destinado al mismo cliente que creó la instancia del `MessageHandler`. Para ello:  
 - Se definió un UUID al momento de instanciar un `MessageHandler`, que representará el ID del cliente que lo creó.  
   - Se eligió utilizar un UUID ya que el gateway no provee ningún tipo de ID de cliente al handler. Se pudo haber utilizado una variable global para el conteo de clientes e implementar un ID incremental, pero el UUID es una opción mucho más limpia.  
-- Todos los mensajes fueron identificados con el respectivo ID de cliente insertado al principio.  
+- Todos los mensajes fueron identificados con el respectivo ID de cliente.  
 - Se utilizaron diccionarios en los nodos de `sum` y `aggregation` para no perder la referencia de a qué cliente pertenece cada suma de frutas.  
 - Al momento de deserializar el top de frutas en el `gateway`, se verificó que el ID que llega en el mensaje sea igual al ID guardado en la instancia de `MessageHandler` del respectivo cliente y se devuelve el resto del mensaje. Sino se retorna `None`:  
   ```python
@@ -49,13 +49,37 @@ Para que cada cliente reciba su respectivo top de frutas, se definió que cada i
 Es el punto de entrada y salida del sistema. Intercambia mensajes con los clientes y las colas internas utilizando distintos protocolos.
 
 ### Sum
- 
+
 Recibe pares  (fruta, cantidad) y aplica la función Suma de la clase `FruitItem`. Por defecto esa suma es la canónica para los números enteros, ej:
 
 `("manzana", 5) + ("manzana", 8) = ("manzana", 13)`
 
 Pero su implementación podría modificarse.
 Cuando se detecta el final de la ingesta de datos envía los pares (fruta, cantidad) totales a los Aggregators.
+
+#### Múltiples nodos Sum
+
+Al momento de manejar múltiples nodos Sum, se detectó la siguiente limitación en el esqueleto otorgado: las instancias de Sum se dividen el trabajo, pero solo una de ellas recibe la notificación de finalización en la ingesta de datos. Como solo una instancia de Sum recibía este mensaje, entonces solo esa instancia mandaba los resultados de las sumas realizadas del cliente especificado, y las otras instancias nunca mandaban las sumatorias del resto de frutas. Esta limitación se resolvió de la siguiente manera:  
+1) **Tipos de mensajes**  
+   Para facilitar la implementación, se definieron los siguientes tres tipos de mensajes que puede procesar el nodo Sum: `FRUIT_RECORD`, `END_OF_RECORDS`, y `END_OF_RECORDS_NOTIF`.  
+2) **Exchange `sum_control_exchange`**  
+   Además de consumir los mensajes de la cola `input_queue` en el hilo principal de `SumFilter`, se levantó otro thread a través del cual se reciben mensajes del exchange `sum_control_exchange`. El objetivo de este exchange es notificar a todos los nodos Sum de la llegada del mensaje `END_OF_RECORDS`. 
+3) **Aviso a los demás nodos a través del exchange**  
+   Cuando llega un `END_OF_RECORDS` a través de la `input_queue`, tan solo se hace:  
+   ```python
+   def _process_eof(self, client_id):
+      self._publish_eof(client_id)
+   ```
+   El método es llamado desde el hilo principal, y se encarga de mandar a través del exchange un mensaje de tipo `END_OF_RECORDS_NOTIF`, de forma tal que todos los nodos lo reciban.
+   - Nota sobre implementación: para poder enviar y recibir mensajes de un mismo exchange desde dos hilos distintos, se tuvo que cambiar ligeramente la implementación del middleware. En pika (RabbitMQ) las conexiones y channels no son thread-safe, para poder asegurar una comunicación segura se la separó en dos conexiones/channels independientes, cada uno para un único flujo (enviar o recibir). 
+4) **Lock**  
+   Se asumió que el mayor tiempo de procesamiento del mensaje `FRUIT_RECORD` se encontraría en el método `_process_data` (que es el encargado de realizar la suma), así que para evitar que se envíen los resultados de las sumatorias mientras los datos están siendo procesados, se colocó un lock. 
+5) **Chequeo de cantidad de EOFs recibidos en Aggregation**  
+   En el nodo de Agreggation, para asegurarse de haber recibido todos los mensajes de un respectivo cliente, se asegura se haber recibido tantos EOFs como cantidad de nodos Sum haya (lo sabe a través de su variable de entorno). Una vez recibidos, manda el resultado de la agregación al nodo Join.  
+6) **Borrado de datos innecesarios**  
+   Una vez enviados los mensajes tanto en Sum como en Aggregator de un cliente específico, se eliminan sus entradas de los diccionarios.  
+7) **Elección de multithreading frente a multiprocessing**  
+   Teniendo en cuenta las limitaciones del lenguaje Python frente al uso de threads, en particular el *Global Interpreter Lock* (GIL), que impide la ejecución simultánea de código Python en CPU dentro de un mismo proceso, se optó igualmente por el uso de multithreading. Esto debido a que en la implementación la carga del trabajo es principalmente de I/O ya que la comunicación se realiza a través de las colas de RabbitMQ, y los threads permiten solapar operaciones de espera de red sin necesidad de paralelismo de CPU. Usar multiprocessing implicaría más overhead por la creación de los procesos y no aportaría beneficios.  
 
 ### Aggregator
 
@@ -69,7 +93,6 @@ Cuando se detecta el final de la ingesta, se envía el top final hacia el gatewa
 
 ## Limitaciones del esqueleto provisto
 
- - No se implementan mecanismos de sincronización que permitan escalar los controles Sum y Aggregator. En particular:
-   - Las instancias de Sum se dividen el trabajo, pero solo una de ellas recibe la notificación de finalización en la ingesta de datos.
+ - No se implementan mecanismos de sincronización que permitan escalar Aggregator. En particular:
    - Las instancias de Sum realizan _broadcast_ a todas las instancias de Aggregator, en lugar de agrupar los datos por algún criterio y evitar procesamiento redundante.
   - No se maneja la señal SIGTERM, con la salvedad de los clientes y el Gateway.
