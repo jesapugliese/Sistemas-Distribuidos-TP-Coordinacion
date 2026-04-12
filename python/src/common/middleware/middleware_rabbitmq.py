@@ -119,7 +119,7 @@ class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
 
     def close(self):
         try: 
-            self._consume_channel.stop_consuming()
+            self.stop_consuming()
             if self._consume_channel.is_open:
                 self._consume_channel.close()
             if self._produce_channel.is_open:
