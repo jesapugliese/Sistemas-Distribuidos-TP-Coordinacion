@@ -15,7 +15,6 @@ TOP_SIZE = int(os.environ["TOP_SIZE"])
 
 
 class AggregationFilter:
-
     def __init__(self):
         self.input_exchange = middleware.MessageMiddlewareExchangeRabbitMQ(
             MOM_HOST, AGGREGATION_PREFIX, [f"{AGGREGATION_PREFIX}_{ID}"]
@@ -23,24 +22,37 @@ class AggregationFilter:
         self.output_queue = middleware.MessageMiddlewareQueueRabbitMQ(
             MOM_HOST, OUTPUT_QUEUE
         )
-        self.fruit_top_per_client = {}
+
+        self._fruit_top_per_client = {}
         self._eof_received_per_client = {}
 
     def _process_data(self, client_id, fruit, amount):
+        """
+        Process a fruit data message. It will update the top of fruits for the client. 
+        The top will be updated in a sorted way.
+        """
+        
         logging.info("Processing data message")
-        fruit_top = self.fruit_top_per_client.get(client_id, [])
+        if client_id not in self._fruit_top_per_client:
+            self._fruit_top_per_client[client_id] = []
+        fruit_top = self._fruit_top_per_client[client_id]
         for i in range(len(fruit_top)):
             if fruit_top[i].fruit == fruit:
                 fruit_top[i] = fruit_top[i] + fruit_item.FruitItem(
                     fruit, amount
                 )
                 fruit_top.sort()
-                self.fruit_top_per_client[client_id] = fruit_top
+                self._fruit_top_per_client[client_id] = fruit_top
                 return
         bisect.insort(fruit_top, fruit_item.FruitItem(fruit, amount))
-        self.fruit_top_per_client[client_id] = fruit_top
+        self._fruit_top_per_client[client_id] = fruit_top
 
     def _process_eof(self, client_id):
+        """
+        Process an EOF message. It will check if EOF messages were received from all sum nodes for the client, 
+        and if so, it will send the top result to the output queue and clean the state of the client.
+        """
+        
         logging.info("Received EOF")
 
         if client_id not in self._eof_received_per_client:
@@ -50,7 +62,9 @@ class AggregationFilter:
             logging.info(f"Waiting for more EOF messages from client {client_id}")
             return
         
-        fruit_chunk = list(self.fruit_top_per_client[client_id][-TOP_SIZE:])
+        if client_id not in self._fruit_top_per_client:
+            self._fruit_top_per_client[client_id] = []
+        fruit_chunk = list(self._fruit_top_per_client[client_id][-TOP_SIZE:])
         fruit_chunk.reverse()
         fruit_top = list(
             map(
@@ -58,22 +72,29 @@ class AggregationFilter:
                 fruit_chunk,
             )
         )
-        self.output_queue.send(message_protocol.internal.serialize([client_id] + fruit_top))
+        self.output_queue.send(message_protocol.internal.serialize(
+                [message_protocol.internal.MsgType.FRUIT_TOP, client_id] + fruit_top
+            )
+        )
 
-        del self.fruit_top_per_client[client_id]
+        del self._fruit_top_per_client[client_id]
         del self._eof_received_per_client[client_id]
 
-    def process_messsage(self, message, ack, nack):
+    def process_message(self, message, ack, nack):
         logging.info("Process message")
         fields = message_protocol.internal.deserialize(message)
-        if len(fields) == 3:
-            self._process_data(*fields)
+        msg_type = fields[0]
+        msg_fields = fields[1:]
+        if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
+            self._process_data(*msg_fields)
+        elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
+            self._process_eof(*msg_fields)
         else:
-            self._process_eof(*fields)
+            logging.error(f"Unknown message type: {msg_type}")
         ack()
 
     def start(self):
-        self.input_exchange.start_consuming(self.process_messsage)
+        self.input_exchange.start_consuming(self.process_message)
 
 
 def main():

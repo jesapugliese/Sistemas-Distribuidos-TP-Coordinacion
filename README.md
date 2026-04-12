@@ -57,7 +57,7 @@ Recibe pares  (fruta, cantidad) y aplica la función Suma de la clase `FruitItem
 Pero su implementación podría modificarse.
 Cuando se detecta el final de la ingesta de datos envía los pares (fruta, cantidad) totales a los Aggregators.
 
-#### Múltiples nodos Sum
+#### Múltiples nodos Sum:
 
 Al momento de manejar múltiples nodos Sum, se detectó la siguiente limitación en el esqueleto otorgado: las instancias de Sum se dividen el trabajo, pero solo una de ellas recibe la notificación de finalización en la ingesta de datos. Como solo una instancia de Sum recibía este mensaje, entonces solo esa instancia mandaba los resultados de las sumas realizadas del cliente especificado, y las otras instancias nunca mandaban las sumatorias del resto de frutas. Esta limitación se resolvió de la siguiente manera:  
 1) **Tipos de mensajes**  
@@ -86,13 +86,29 @@ Al momento de manejar múltiples nodos Sum, se detectó la siguiente limitación
 Consolida los datos de las distintas instancias de Sum.
 Cuando se detecta el final de la ingesta, se calcula un top parcial y se envía esa información al Joiner.
 
+#### Múltiples nodos Aggregator:
+
+Al momento de manejar múltiples nodos Aggregator, se detectó la siguiente limitación en el esqueleto otorgado: las instancias de Sum realizan _broadcast_ a todas las instancias de Aggregator, en lugar de agrupar los datos por algún criterio y evitar procesamiento redundante. Esta limitación se resolvió de la siguiente manera:  
+1) **Repartición de los mensajes a través de los exchanges**  
+   Para evitar la redundancia al hacer _broadcast_, se decidió repartir los mensajes a través de los exchanges de la siguiente manera: a cada par (fruta, ID de cliente) se le asigna un ID de Aggregator (sabemos cuántos aggregators hay gracias a la variable de entorno `AGGREGATION_AMOUNT`). De esta manera, las sumatorias de las mismas frutas de un mismo cliente llegarán a un mismo nodo de agregación, quedando este con la suma final para esa fruta y ese cliente.  
+2) **Tabla de routeo**  
+   La asignación de los Aggregator para cada par (fruta, ID de cliente) fue hecha siguiendo la siguiente lógica:  
+   Una vez que recibimos un par (fruta, ID de cliente), recorremos los ID de los aggregators (de `0` a `AGGREGATION_AMOUNT`):  
+   - Si un ID no fue asignado a ningún par, se utiliza ese.  
+   - En caso contrario, se utiliza el siguiente ID que tenga menos asignaciones de pares (fruta, ID de cliente). Así se logra un routeo igualitario para cada nodo Aggregator.  
+   - En caso de empate, se elige el primer ID (`0`).  
+3) **Tops parciales**  
+   Cada nodo Aggregator irá calculando tops parciales sobre las sumatorias de frutas por cliente que tenga. Una vez recibidos los EOFs de cada nodo Sum, envía los tops parciales al nodo Join. Aclaración: en el nodo Aggregator se envía el mensaje de tops parciales haya o no haya un top parcial de ese cliente para que el nodo Join pueda "saber" cuándo calcular el top final.  
+
 ### Joiner
 
 Recibe tops parciales de las instancias del Aggregator.
 Cuando se detecta el final de la ingesta, se envía el top final hacia el gateway para ser entregado al cliente.
 
+#### Múltiples réplicas:  
+
+Con múltiples réplicas del nodo Aggregator, el nodo Join acumula los tops parciales recibidos hasta que alcanza `AGGREGATION_AMOUNT` tops parciales para el cliente específico. Una vez tiene todos los tops parciales del cliente, genera un top final que envía al nodo Gateway para que le llegue al cliente. 
+
 ## Limitaciones del esqueleto provisto
 
- - No se implementan mecanismos de sincronización que permitan escalar Aggregator. En particular:
-   - Las instancias de Sum realizan _broadcast_ a todas las instancias de Aggregator, en lugar de agrupar los datos por algún criterio y evitar procesamiento redundante.
-  - No se maneja la señal SIGTERM, con la salvedad de los clientes y el Gateway.
+- No se maneja la señal SIGTERM, con la salvedad de los clientes y el Gateway.
