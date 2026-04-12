@@ -3,6 +3,7 @@ import logging
 import threading
 import queue
 import signal
+import hashlib
 
 from common import middleware, message_protocol, fruit_item
 
@@ -78,14 +79,20 @@ class SumFilter:
 
     def _route_fruit(self, client_id, fruit):
         """
-        If a fruit is not routed (this means it is not assigned to any aggregator ID),
-        it will be assigned to one of them and the rest of Sum nodes will be notified. 
+        Assign (client_id, fruit) to an aggregator using consistent hashing.
+        Ensures:
+        - deterministic across sum nodes
+        - uniform distribution of fruits to aggregators
         """
 
         if fruit in self._aggregators_routing_table and client_id in self._aggregators_routing_table[fruit]:
             return
 
-        aggregator_id_sink = len(fruit) % AGGREGATION_AMOUNT
+        key = f"{client_id}:{fruit}".encode("utf-8")
+        digest = hashlib.md5(key).hexdigest()
+        hash_int = int(digest, 16)
+        aggregator_id_sink = hash_int % AGGREGATION_AMOUNT
+
         self._save_aggregator_routing(client_id, fruit, aggregator_id_sink)
 
     def _save_aggregator_routing(self, client_id, fruit, aggregator_id):
