@@ -1,6 +1,7 @@
 import os
 import logging
 import threading
+import queue
 
 from common import middleware, message_protocol, fruit_item
 
@@ -33,6 +34,10 @@ class SumFilter:
         self._fruits_per_aggregator = {} # Dictionary that maps each aggregator to an amount of fruits assigned.
         self._lock_shared_state = threading.Lock()
 
+        self._sender_working_queue = queue.Queue()
+
+        self._running = True
+
     def _process_data(self, client_id, fruit, amount):
         """
         Process a fruit data message. It will route the fruit to an aggregator and update the 
@@ -61,6 +66,7 @@ class SumFilter:
             return
 
         aggregator_id = self._get_aggregator_id_sink()
+        self._save_aggregator_routing(fruit, client_id, aggregator_id)
         self._publish_fruit_routing(client_id, fruit, aggregator_id)
 
     def _get_aggregator_id_sink(self):
@@ -83,6 +89,20 @@ class SumFilter:
 
         return 0
     
+    def _save_aggregator_routing(self, client_id, fruit, aggregator_id):
+        """
+        Update the routing table with the information of a fruit routing. 
+        """
+
+        if fruit in self._aggregators_routing_table and client_id in self._aggregators_routing_table[fruit]:
+            return
+
+        if fruit not in self._aggregators_routing_table:
+            self._aggregators_routing_table[fruit] = {}
+        if client_id not in self._aggregators_routing_table[fruit]:
+            self._aggregators_routing_table[fruit][client_id] = aggregator_id
+        self._fruits_per_aggregator[aggregator_id] += 1
+
     def _publish_fruit_routing(self, client_id, fruit, aggregator_id):
         """
         Publish a fruit routing message to the sum control exchange so the rest of Sum 
@@ -90,24 +110,10 @@ class SumFilter:
         """
         
         logging.info(f"Publishing fruit routing message")
-        self.sum_control_exchange.send(
-            message_protocol.internal.serialize([
-                message_protocol.internal.MsgType.FRUIT_ROUTING_NOTIF, 
-                client_id, fruit, aggregator_id])
-        )
-
-    def _process_fruit_routing_notif(self, client_id, fruit, aggregator_id):
-        """
-        Update the routing table with the information of a fruit routing message 
-        received from the sum control exchange.
-        """
-
-        logging.info(f"Process fruit routing notification")
-        if fruit not in self._aggregators_routing_table:
-            self._aggregators_routing_table[fruit] = {}
-        if client_id not in self._aggregators_routing_table[fruit]:
-            self._aggregators_routing_table[fruit][client_id] = aggregator_id
-        self._fruits_per_aggregator[aggregator_id] += 1
+        self._sender_working_queue.put((self.sum_control_exchange, message_protocol.internal.serialize([
+            message_protocol.internal.MsgType.FRUIT_ROUTING_NOTIF, 
+            client_id, fruit, aggregator_id]
+        )))
 
     def _process_eof(self, client_id):
         self._publish_eof(client_id)
@@ -119,11 +125,9 @@ class SumFilter:
         """
 
         logging.info(f"Publishing EOF message")
-        self.sum_control_exchange.send(
-            message_protocol.internal.serialize([
-                message_protocol.internal.MsgType.END_OF_RECORDS_NOTIF, client_id]
-            )
-        )
+        self._sender_working_queue.put((self.sum_control_exchange, message_protocol.internal.serialize([
+            message_protocol.internal.MsgType.END_OF_RECORDS_NOTIF, client_id]
+        )))
 
     def _process_eof_notif(self, client_id):
         """
@@ -136,10 +140,9 @@ class SumFilter:
         self._send_sum_result(client_id)
         logging.info(f"Broadcasting EOF message")
         for data_output_exchange in self.data_output_exchanges:
-            data_output_exchange.send(message_protocol.internal.serialize(
-                    [message_protocol.internal.MsgType.END_OF_RECORDS, client_id]
-                )
-            )
+            self._sender_working_queue.put((data_output_exchange, message_protocol.internal.serialize(
+                [message_protocol.internal.MsgType.END_OF_RECORDS, client_id]
+            )))
 
         if client_id in self._amount_by_fruit_per_client:
             del self._amount_by_fruit_per_client[client_id]
@@ -157,13 +160,11 @@ class SumFilter:
         for fruit_item in fruits_final_sum.values():
             sink_aggregator_id = self._aggregators_routing_table[fruit_item.fruit][client_id]
             exchange = self.data_output_exchanges[sink_aggregator_id]
-            exchange.send(
-                message_protocol.internal.serialize(
-                    [message_protocol.internal.MsgType.FRUIT_RECORD, client_id, fruit_item.fruit, fruit_item.amount]
-                )
-            )
+            self._sender_working_queue.put((exchange, message_protocol.internal.serialize(
+                [message_protocol.internal.MsgType.FRUIT_RECORD, client_id, fruit_item.fruit, fruit_item.amount]
+            )))
 
-    def process_data_message(self, message, ack, nack):
+    def _process_data_message(self, message, ack, nack):
         fields = message_protocol.internal.deserialize(message)
         msg_type = fields[0]
         msg_fields = fields[1:]
@@ -171,7 +172,7 @@ class SumFilter:
             if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
                 self._process_data(*msg_fields)
             elif msg_type == message_protocol.internal.MsgType.FRUIT_ROUTING_NOTIF:
-                self._process_fruit_routing_notif(*msg_fields)
+                self._save_aggregator_routing(*msg_fields)
             elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
                 self._process_eof(*msg_fields)
             elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS_NOTIF:
@@ -180,10 +181,24 @@ class SumFilter:
                 logging.error(f"Unknown message type: {msg_type}")
         ack()
 
+    def _sender_loop(self):
+        while self._running:
+            exchange, message = self._sender_working_queue.get()
+            exchange.send(message)
+
     def start(self):
-        threading.Thread(target=self.sum_control_exchange.start_consuming, 
-                                                          args=(self.process_data_message,)).start()
-        self.input_queue.start_consuming(self.process_data_message)
+        sender_thread = threading.Thread(target=self._sender_loop)
+        sender_thread.start()
+
+        sum_control_consumer_thread = threading.Thread(target=self.sum_control_exchange.start_consuming, 
+                                                          args=(self._process_data_message,))
+        sum_control_consumer_thread.start()
+
+        self.input_queue.start_consuming(self._process_data_message)
+
+        sum_control_consumer_thread.join()
+        self._running = False
+        sender_thread.join()
 
 def main():
     logging.basicConfig(level=logging.INFO)
