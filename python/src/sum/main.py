@@ -65,30 +65,12 @@ class SumFilter:
         if fruit in self._aggregators_routing_table and client_id in self._aggregators_routing_table[fruit]:
             return
 
-        aggregator_id = self._get_aggregator_id_sink()
-        self._save_aggregator_routing(fruit, client_id, aggregator_id)
-        self._publish_fruit_routing(client_id, fruit, aggregator_id)
+        aggregator_id_sink = len(fruit) % AGGREGATION_AMOUNT
+        if aggregator_id_sink not in self._fruits_per_aggregator:
+            self._fruits_per_aggregator[aggregator_id_sink] = 0
+        self._fruits_per_aggregator[aggregator_id_sink] += 1
+        self._save_aggregator_routing(client_id, fruit, aggregator_id_sink)
 
-    def _get_aggregator_id_sink(self):
-        """
-        Return the aggregator ID with de minimum amount of fruits assigned. 
-        In case of a tie, return the first ID (0). 
-        """
-
-        fruits_amount = float('-inf')
-
-        for aggregator_id in range(AGGREGATION_AMOUNT):
-            if aggregator_id not in self._fruits_per_aggregator:
-                self._fruits_per_aggregator[aggregator_id] = 0
-                return aggregator_id
-
-            if self._fruits_per_aggregator[aggregator_id] < fruits_amount:
-                return aggregator_id
-
-            fruits_amount = self._fruits_per_aggregator[aggregator_id]
-
-        return 0
-    
     def _save_aggregator_routing(self, client_id, fruit, aggregator_id):
         """
         Update the routing table with the information of a fruit routing. 
@@ -102,18 +84,6 @@ class SumFilter:
         if client_id not in self._aggregators_routing_table[fruit]:
             self._aggregators_routing_table[fruit][client_id] = aggregator_id
         self._fruits_per_aggregator[aggregator_id] += 1
-
-    def _publish_fruit_routing(self, client_id, fruit, aggregator_id):
-        """
-        Publish a fruit routing message to the sum control exchange so the rest of Sum 
-        nodes can update their routing tables.
-        """
-        
-        logging.info(f"Publishing fruit routing message")
-        self._sender_working_queue.put((self.sum_control_exchange, message_protocol.internal.serialize([
-            message_protocol.internal.MsgType.FRUIT_ROUTING_NOTIF, 
-            client_id, fruit, aggregator_id]
-        )))
 
     def _process_eof(self, client_id):
         self._publish_eof(client_id)
@@ -171,8 +141,6 @@ class SumFilter:
         with self._lock_shared_state:
             if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
                 self._process_data(*msg_fields)
-            elif msg_type == message_protocol.internal.MsgType.FRUIT_ROUTING_NOTIF:
-                self._save_aggregator_routing(*msg_fields)
             elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
                 self._process_eof(*msg_fields)
             elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS_NOTIF:

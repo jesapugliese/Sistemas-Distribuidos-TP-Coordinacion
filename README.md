@@ -72,13 +72,15 @@ Al momento de manejar múltiples nodos Sum, se detectó la siguiente limitación
    ```
    El método es llamado desde el hilo principal, y se encarga de mandar a través del exchange un mensaje de tipo `END_OF_RECORDS_NOTIF`, de forma tal que todos los nodos lo reciban.
    - Nota sobre implementación: para poder enviar y recibir mensajes de un mismo exchange desde dos hilos distintos, se tuvo que cambiar ligeramente la implementación del middleware. En pika (RabbitMQ) las conexiones y channels no son thread-safe, para poder asegurar una comunicación segura se la separó en dos conexiones/channels independientes, cada uno para un único flujo (enviar o recibir). 
-4) **Lock**  
+4) **Hilo sender**  
+   El envío de mensajes fue separado en otro hilo, con el cual los hilos "consumers" se comunican a través de una cola, para poder manejar correctamente el cierre del sistema ante una señal SIGTERM. Al desacoplar el procesamiento del envío, se puede detener primero el consumo de mensajes y luego drenar la cola de envíos pendientes antes de finalizar el proceso.  
+5) **Lock**  
    Se asumió que el mayor tiempo de procesamiento del mensaje `FRUIT_RECORD` se encontraría en el método `_process_data` (que es el encargado de realizar la suma), así que para evitar que se envíen los resultados de las sumatorias mientras los datos están siendo procesados, se colocó un lock. 
-5) **Chequeo de cantidad de EOFs recibidos en Aggregation**  
+6) **Chequeo de cantidad de EOFs recibidos en Aggregation**  
    En el nodo de Agreggation, para asegurarse de haber recibido todos los mensajes de un respectivo cliente, se asegura se haber recibido tantos EOFs como cantidad de nodos Sum haya (lo sabe a través de su variable de entorno). Una vez recibidos, manda el resultado de la agregación al nodo Join.  
-6) **Borrado de datos innecesarios**  
+7) **Borrado de datos innecesarios**  
    Una vez enviados los mensajes tanto en Sum como en Aggregator de un cliente específico, se eliminan sus entradas de los diccionarios.  
-7) **Elección de multithreading frente a multiprocessing**  
+8) **Elección de multithreading frente a multiprocessing**  
    Teniendo en cuenta las limitaciones del lenguaje Python frente al uso de threads, en particular el *Global Interpreter Lock* (GIL), que impide la ejecución simultánea de código Python en CPU dentro de un mismo proceso, se optó igualmente por el uso de multithreading. Esto debido a que en la implementación la carga del trabajo es principalmente de I/O ya que la comunicación se realiza a través de las colas de RabbitMQ, y los threads permiten solapar operaciones de espera de red sin necesidad de paralelismo de CPU. Usar multiprocessing implicaría más overhead por la creación de los procesos y no aportaría beneficios.  
 
 ### Aggregator
@@ -92,11 +94,10 @@ Al momento de manejar múltiples nodos Aggregator, se detectó la siguiente limi
 1) **Repartición de los mensajes a través de los exchanges**  
    Para evitar la redundancia al hacer _broadcast_, se decidió repartir los mensajes a través de los exchanges de la siguiente manera: a cada par (fruta, ID de cliente) se le asigna un ID de Aggregator (sabemos cuántos aggregators hay gracias a la variable de entorno `AGGREGATION_AMOUNT`). De esta manera, las sumatorias de las mismas frutas de un mismo cliente llegarán a un mismo nodo de agregación, quedando este con la suma final para esa fruta y ese cliente.  
 2) **Tabla de routeo**  
-   La asignación de los Aggregator para cada par (fruta, ID de cliente) fue hecha siguiendo la siguiente lógica:  
-   Una vez que recibimos un par (fruta, ID de cliente), recorremos los ID de los aggregators (de `0` a `AGGREGATION_AMOUNT`):  
-   - Si un ID no fue asignado a ningún par, se utiliza ese.  
-   - En caso contrario, se utiliza el siguiente ID que tenga menos asignaciones de pares (fruta, ID de cliente). Así se logra un routeo igualitario para cada nodo Aggregator.  
-   - En caso de empate, se elige el primer ID (`0`).  
+   La asignación de los Aggregator para cada par (fruta, ID de cliente) fue hecha siguiendo la siguiente lógica: todas las frutas con un mismo nombre van a un mismo Aggregator. Esto se calculó de la siguiente manera:   
+   ```python
+   aggregator_id_sink = len(fruit) % AGGREGATION_AMOUNT
+   ```  
 3) **Tops parciales**  
    Cada nodo Aggregator irá calculando tops parciales sobre las sumatorias de frutas por cliente que tenga. Una vez recibidos los EOFs de cada nodo Sum, envía los tops parciales al nodo Join. Aclaración: en el nodo Aggregator se envía el mensaje de tops parciales haya o no haya un top parcial de ese cliente para que el nodo Join pueda "saber" cuándo calcular el top final.  
 
