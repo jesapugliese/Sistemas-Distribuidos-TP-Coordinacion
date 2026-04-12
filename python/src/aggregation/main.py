@@ -1,6 +1,7 @@
 import os
 import logging
 import bisect
+import signal
 
 from common import middleware, message_protocol, fruit_item
 
@@ -26,12 +27,31 @@ class AggregationFilter:
         self._fruit_top_per_client = {}
         self._eof_received_per_client = {}
 
+        self._running = True
+
+        signal.signal(signal.SIGTERM, self.handle_sigterm)
+
+    def handle_sigterm(self, signum, frame):
+        logging.info("Recieved SIGTERM signal")
+        self._running = False
+        self._stop_consuming_messages()
+
+    def _stop_consuming_messages(self):
+        logging.info("Stopping consuming messages")
+        try:
+            self.input_exchange.stop_consuming()
+            self.output_queue.stop_consuming()
+        except middleware.MessageMiddlewareDisconnectedError as e:
+            logging.error(f"Error middleware disconnected: {e}")
+        except Exception as e:
+            logging.error(f"Error stopping consuming messages: {e}")
+
     def _process_data(self, client_id, fruit, amount):
         """
         Process a fruit data message. It will update the top of fruits for the client. 
         The top will be updated in a sorted way.
         """
-        
+
         logging.info("Processing data message")
         if client_id not in self._fruit_top_per_client:
             self._fruit_top_per_client[client_id] = []
@@ -59,7 +79,7 @@ class AggregationFilter:
             self._eof_received_per_client[client_id] = 0
         self._eof_received_per_client[client_id] += 1
         if self._eof_received_per_client[client_id] < SUM_AMOUNT:
-            logging.info(f"Waiting for more EOF messages from client {client_id}")
+            logging.info(f"Waiting for more EOF messages from client")
             return
         
         if client_id not in self._fruit_top_per_client:
@@ -80,28 +100,48 @@ class AggregationFilter:
         del self._fruit_top_per_client[client_id]
         del self._eof_received_per_client[client_id]
 
-    def process_message(self, message, ack, nack):
-        logging.info("Process message")
-        fields = message_protocol.internal.deserialize(message)
-        msg_type = fields[0]
-        msg_fields = fields[1:]
-        if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
-            self._process_data(*msg_fields)
-        elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
-            self._process_eof(*msg_fields)
-        else:
-            logging.error(f"Unknown message type: {msg_type}")
-        ack()
+    def _process_data_message(self, message, ack, nack):
+        try:
+            logging.info("Process message")
+            fields = message_protocol.internal.deserialize(message)
+            msg_type = fields[0]
+            msg_fields = fields[1:]
+            if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
+                self._process_data(*msg_fields)
+            elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
+                self._process_eof(*msg_fields)
+            else:
+                logging.error(f"Unknown message type: {msg_type}")
+            ack()
+        except middleware.MessageMiddlewareDisconnectedError as e:
+            if self._running:
+                logging.error(f"Connection with RabbitMQ server lost: {e}")
+        except middleware.MessageMiddlewareMessageError as e:
+            if self._running:
+                logging.error(f"Error processing message: {e}")
+        except Exception as e:
+            if self._running:
+                logging.error(f"Unexpected error: {e}")
+                nack()
+                self._stop_consuming_messages()
 
     def start(self):
-        self.input_exchange.start_consuming(self.process_message)
+        self.input_exchange.start_consuming(self._process_data_message)
 
+        try:
+            self.input_exchange.close()
+            self.output_queue.close()
+        except middleware.MessageMiddlewareCloseError as e:
+            logging.error(f"Error closing RabbitMQ connections: {e}")
+
+        if self._running:
+            return 1
+        return 0
 
 def main():
     logging.basicConfig(level=logging.INFO)
     aggregation_filter = AggregationFilter()
-    aggregation_filter.start()
-    return 0
+    return aggregation_filter.start()
 
 
 if __name__ == "__main__":

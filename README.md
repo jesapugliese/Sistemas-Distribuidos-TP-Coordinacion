@@ -109,7 +109,3 @@ Cuando se detecta el final de la ingesta, se envía el top final hacia el gatewa
 #### Múltiples réplicas:  
 
 Con múltiples réplicas del nodo Aggregator, el nodo Join acumula los tops parciales recibidos hasta que alcanza `AGGREGATION_AMOUNT` tops parciales para el cliente específico. Una vez tiene todos los tops parciales del cliente, genera un top final que envía al nodo Gateway para que le llegue al cliente. 
-
-## Limitaciones del esqueleto provisto
-
-- No se maneja la señal SIGTERM, con la salvedad de los clientes y el Gateway.

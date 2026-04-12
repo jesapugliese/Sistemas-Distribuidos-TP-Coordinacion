@@ -2,6 +2,7 @@ import os
 import logging
 import threading
 import queue
+import signal
 
 from common import middleware, message_protocol, fruit_item
 
@@ -31,12 +32,31 @@ class SumFilter:
 
         self._amount_by_fruit_per_client = {} # Dictionary that maps each client to a dictionary that maps each fruit to its FruitItem.
         self._aggregators_routing_table = {} # Dictionary that maps each fruit to a dictionary that maps each client to an aggregator ID.
-        self._fruits_per_aggregator = {} # Dictionary that maps each aggregator to an amount of fruits assigned.
         self._lock_shared_state = threading.Lock()
 
         self._sender_working_queue = queue.Queue()
 
         self._running = True
+
+        signal.signal(signal.SIGTERM, self.handle_sigterm)
+
+    def handle_sigterm(self, signum, frame):
+        logging.info("Recieved SIGTERM signal")
+        self._running = False
+        self._stop_consuming_messages()
+        self._sender_working_queue.put(None)
+
+    def _stop_consuming_messages(self):
+        logging.info("Stopping consuming messages")
+        try: 
+            self.input_queue.stop_consuming()
+            self.sum_control_exchange.stop_consuming()
+            for data_output_exchange in self.data_output_exchanges:
+                data_output_exchange.stop_consuming()
+        except middleware.MessageMiddlewareDisconnectedError as e:
+            logging.error(f"Error middleware disconnected: {e}")
+        except Exception as e:
+            logging.error(f"Error stopping consuming messages: {e}")
 
     def _process_data(self, client_id, fruit, amount):
         """
@@ -66,9 +86,6 @@ class SumFilter:
             return
 
         aggregator_id_sink = len(fruit) % AGGREGATION_AMOUNT
-        if aggregator_id_sink not in self._fruits_per_aggregator:
-            self._fruits_per_aggregator[aggregator_id_sink] = 0
-        self._fruits_per_aggregator[aggregator_id_sink] += 1
         self._save_aggregator_routing(client_id, fruit, aggregator_id_sink)
 
     def _save_aggregator_routing(self, client_id, fruit, aggregator_id):
@@ -83,7 +100,6 @@ class SumFilter:
             self._aggregators_routing_table[fruit] = {}
         if client_id not in self._aggregators_routing_table[fruit]:
             self._aggregators_routing_table[fruit][client_id] = aggregator_id
-        self._fruits_per_aggregator[aggregator_id] += 1
 
     def _process_eof(self, client_id):
         self._publish_eof(client_id)
@@ -135,24 +151,48 @@ class SumFilter:
             )))
 
     def _process_data_message(self, message, ack, nack):
-        fields = message_protocol.internal.deserialize(message)
-        msg_type = fields[0]
-        msg_fields = fields[1:]
-        with self._lock_shared_state:
-            if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
-                self._process_data(*msg_fields)
-            elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
-                self._process_eof(*msg_fields)
-            elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS_NOTIF:
-                self._process_eof_notif(*msg_fields)
-            else:
-                logging.error(f"Unknown message type: {msg_type}")
-        ack()
+        try:
+            fields = message_protocol.internal.deserialize(message)
+            msg_type = fields[0]
+            msg_fields = fields[1:]
+            with self._lock_shared_state:
+                if msg_type == message_protocol.internal.MsgType.FRUIT_RECORD:
+                    self._process_data(*msg_fields)
+                elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS:
+                    self._process_eof(*msg_fields)
+                elif msg_type == message_protocol.internal.MsgType.END_OF_RECORDS_NOTIF:
+                    self._process_eof_notif(*msg_fields)
+                else:
+                    logging.error(f"Unknown message type: {msg_type}")
+            ack()
+        except Exception as e:
+            if self._running:
+                logging.error(f"Unexpected error: {e}")
+                nack()
+                self._stop_consuming_messages()
 
     def _sender_loop(self):
-        while self._running:
-            exchange, message = self._sender_working_queue.get()
-            exchange.send(message)
+        """
+        Loop for sending messages asynchronously to the exchanges. Messages to be sent 
+        will be received from the sender working queue.
+        """
+
+        while self._running or not self._sender_working_queue.empty():
+            task = self._sender_working_queue.get()
+            if task is None: # EXIT
+                self._sender_working_queue.task_done()
+                break
+            exchange, message = task
+            try:
+                exchange.send(message)
+            except middleware.MessageMiddlewareDisconnectedError as e:
+                if self._running:
+                    logging.error(f"Connection with RabbitMQ server lost: {e}")
+            except middleware.MessageMiddlewareMessageError as e:
+                if self._running:
+                    logging.error(f"Error processing message: {e}")
+            finally:
+                self._sender_working_queue.task_done()
 
     def start(self):
         sender_thread = threading.Thread(target=self._sender_loop)
@@ -165,14 +205,28 @@ class SumFilter:
         self.input_queue.start_consuming(self._process_data_message)
 
         sum_control_consumer_thread.join()
-        self._running = False
+
+        exit_code = 0
+        if self._running:
+            self._running = False
+            exit_code = 1
+
         sender_thread.join()
+
+        try:
+            self.input_queue.close()
+            self.sum_control_exchange.close()
+            for data_output_exchange in self.data_output_exchanges:
+                data_output_exchange.close()
+        except middleware.MessageMiddlewareCloseError as e:
+            logging.error(f"Error closing RabbitMQ connections: {e}")
+
+        return exit_code
 
 def main():
     logging.basicConfig(level=logging.INFO)
     sum_filter = SumFilter()
-    sum_filter.start()
-    return 0
+    return sum_filter.start()
 
 
 if __name__ == "__main__":
