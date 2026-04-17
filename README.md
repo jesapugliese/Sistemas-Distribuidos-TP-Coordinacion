@@ -94,13 +94,13 @@ Al momento de manejar múltiples nodos Aggregator, se detectó la siguiente limi
 1) **Repartición de los mensajes a través de los exchanges**  
    Para evitar la redundancia al hacer _broadcast_, se decidió repartir los mensajes a través de los exchanges de la siguiente manera: a cada par (fruta, ID de cliente) se le asigna un ID de Aggregator (sabemos cuántos aggregators hay gracias a la variable de entorno `AGGREGATION_AMOUNT`). De esta manera, las sumatorias de las mismas frutas de un mismo cliente llegarán a un mismo nodo de agregación, quedando este con la suma final para esa fruta y ese cliente.  
 2) **Tabla de routeo**  
-   La asignación de los Aggregator para cada par (ID de cliente, fruta) fue hecha siguiendo la siguiente lógica: para que la asignación sea uniformemente distribuida, determinística, y minimizar la comunicación entre los nodos Sum, se optó por hacer uso de un hash determinístico para calcular el ID del Aggregator.  
+   La asignación de los Aggregator para cada par (ID de cliente, fruta) fue hecha siguiendo la siguiente lógica: para que la asignación sea uniformemente distribuida, determinística, y minimizar la comunicación entre los nodos Sum, se optó por hacer uso de un hash determinístico y con una buena distribución para calcular el ID del Aggregator al que iría cada par.  
    ```python
-   key = f"{client_id}:{fruit}".encode("utf-8")
-   digest = hashlib.md5(key).hexdigest()
-   hash_int = int(digest, 16)
+   key = f"{client_id}:{fruit}".encode()
+   hash_int = zlib.crc32(key)
    aggregator_id_sink = hash_int % AGGREGATION_AMOUNT
    ```  
+   Para este caso nos bastaba con este hash. Como no necesitabamos garantizar seguridad ni resistencia a ataques, no se utilizó un hash criptográfico.  
 3) **Tops parciales**  
    Cada nodo Aggregator irá calculando tops parciales sobre las sumatorias de frutas por cliente que tenga. Una vez recibidos los EOFs de cada nodo Sum, envía los tops parciales al nodo Join. Aclaración: en el nodo Aggregator se envía el mensaje de tops parciales haya o no haya un top parcial de ese cliente para que el nodo Join pueda "saber" cuándo calcular el top final.  
 

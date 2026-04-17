@@ -3,7 +3,7 @@ import logging
 import threading
 import queue
 import signal
-import hashlib
+import zlib
 
 from common import middleware, message_protocol, fruit_item
 
@@ -88,9 +88,8 @@ class SumFilter:
         if fruit in self._aggregators_routing_table and client_id in self._aggregators_routing_table[fruit]:
             return
 
-        key = f"{client_id}:{fruit}".encode("utf-8")
-        digest = hashlib.md5(key).hexdigest()
-        hash_int = int(digest, 16)
+        key = f"{client_id}:{fruit}".encode()
+        hash_int = zlib.crc32(key)
         aggregator_id_sink = hash_int % AGGREGATION_AMOUNT
 
         self._save_aggregator_routing(client_id, fruit, aggregator_id_sink)
