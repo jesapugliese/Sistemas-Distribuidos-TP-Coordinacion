@@ -112,3 +112,9 @@ Cuando se detecta el final de la ingesta, se envía el top final hacia el gatewa
 #### Múltiples réplicas:  
 
 Con múltiples réplicas del nodo Aggregator, el nodo Join acumula los tops parciales recibidos hasta que alcanza `AGGREGATION_AMOUNT` tops parciales para el cliente específico. Una vez tiene todos los tops parciales del cliente, genera un top final que envía al nodo Gateway para que le llegue al cliente. 
+
+## Escalabilidad
+
+El sistema escala respecto a la cantidad de clientes y a la cantidad de nodos de control.  
+Respecto a los clientes, cada uno se identifica con un ID (UUID), y en el gateway y los nodos intermedios (`Sum`, `Aggregator`, `Joiner`) se manejan estructuras indexadas por cliente, permitiendo el procesamiento de varios clientes a la vez sin mezclar sus estados. Además, el uso de las colas de RabbitMQ facilita el escalamiento horizontal ya que las colas desacoplan los productores de los consumidores y facilitan la incorporación de nuevos nodos.  
+Respecto a los nodos de control, en `Sum` la carga se distribuye uniformemente mediante exchanges, mientras que en `Aggregator` se logra esto particionando el trabajo a través del uso de hashing determinístico. El `Joiner` es el punto final de sincronización, pero siendo que maneja poca cantidad de datos (solo combina los tops parciales), no representa una gran limitante de escalabilidad en escenarios de alta concurrencia.  
